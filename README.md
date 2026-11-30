@@ -150,8 +150,48 @@ cp android/app/build/outputs/apk/release/app-release.apk \
 
 > O build de release atual usa a chave de depuração gerada pelo projeto. Ele serve para
 > testes e instalação local, mas não deve ser distribuído como build oficial. Para uma
-> distribuição real, configure uma keystore de release e a assinatura em
-> `apps/mobile/android/app/build.gradle`.
+> distribuição real, use o workflow do GitHub Actions descrito abaixo.
+
+### Builds de release no GitHub
+
+Os APKs oficiais são compilados e assinados pelo GitHub Actions, sem necessidade de
+Android SDK local.
+
+1. Abra **Actions → Android release → Run workflow** em `main` e aprove o environment
+   `release` quando solicitado.
+2. Ao final da execução, o APK fica anexado a um release em **rascunho** (`build-N`) e
+   também como artefato do workflow (`open-taxi-rj-apk`).
+3. Baixe `open-taxi-rj.apk`, instale e teste.
+4. Publique o rascunho quando estiver pronto para distribuir.
+
+Releases em rascunho não são públicos e ficam fora de `/releases/latest/download`, então
+o link de download só funciona depois da publicação.
+
+Configuração única, em **Settings → Environments → New environment → `release`**:
+
+| Item | Valor |
+| --- | --- |
+| Environment | `release`, com revisores obrigatórios e `main` como única branch de deploy |
+| Secret `ANDROID_KEYSTORE_BASE64` | `base64 open-taxi-rj-release.jks` (quebras de linha são aceitas) |
+| Secret `ANDROID_KEYSTORE_PASSWORD` | senha da keystore |
+| Secret `ANDROID_KEY_ALIAS` | alias usado na criação da chave |
+
+Guarde a keystore e a senha em local seguro. Sem elas, nenhum build futuro consegue
+atualizar um app já instalado.
+
+Versionamento: o `versionName` permanece `4.1.20`; cada release recebe o próximo contador
+`N`, registrado na tag `build-N`, e o `versionCode` é gravado como `1000 + N` durante o
+build. A tag é a fonte da verdade; o workflow nunca faz commit no repositório. O APK
+contém apenas as ABIs `armeabi-v7a` e `arm64-v8a`, portanto não instala em emulador.
+
+Os builds anteriores usavam a chave de depuração, e um APK assinado com a chave de
+release não instala por cima deles:
+
+```sh
+adb uninstall org.opentaxirj.client
+```
+
+Desinstalar remove os dados locais do app e altera o `deviceId` enviado ao servidor.
 
 ### Build de desenvolvimento
 

@@ -1,0 +1,267 @@
+# Builds and signs a release APK and attaches it to a draft GitHub release.
+# Start it from the Actions tab; the tag `build-N`, the versionCode and the
+# release notes are all derived by the workflow. Secrets live in the `release`
+# environment.
+
+name: Android release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+env:
+  EXPO_PUBLIC_API_BASE_URL: https://api-passenger.app.taxi.rio
+  EXPO_PUBLIC_WS_URL: wss://wss-passenger.app.taxi.rio
+  EXPO_PUBLIC_RTDB_URL: https://taxi-rio.firebaseio.com
+  EXPO_PUBLIC_FIREBASE_EMULATOR: '0'
+  EXPO_PUBLIC_RIDE_LOG: '0'
+  EXPO_PUBLIC_DRIVER_PHOTO_BASE_URL: https://files.apps.taxi.rio/google/storage/url/drivers
+  RN_ARCHITECTURES: armeabi-v7a,arm64-v8a
+  CI: 'true'
+  EXPO_NO_TELEMETRY: '1'
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    if: github.repository == 'miguelfreitas/OpenTaxiRJ'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release
+    defaults:
+      run:
+        working-directory: apps/mobile
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute build number
+        id: version
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" == refs/tags/build-* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ^build-([1-9][0-9]*)$ ]]; then
+              echo "::error::Unsupported tag ${GITHUB_REF_NAME}; expected build-N with N >= 1"
+              exit 1
+            fi
+            n="${BASH_REMATCH[1]}"
+          else
+            tags="$(git tag -l 'build-*')"
+            releases="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name')"
+            existing="$(
+              printf '%s\n%s\n' "$tags" "$releases" | grep -Eo '^build-[0-9]+$' | sed 's/^build-//' || true
+            )"
+
+            max=0
+            while read -r value; do
+              [ -n "$value" ] || continue
+              value=$(( 10#$value ))
+              if [ "$value" -gt "$max" ]; then
+                max="$value"
+              fi
+            done <<< "$existing"
+
+            n=$(( max + 1 ))
+          fi
+
+          echo "build_number=$n" >> "$GITHUB_OUTPUT"
+          echo "tag=build-$n" >> "$GITHUB_OUTPUT"
+          echo "version_code=$(( 1000 + n ))" >> "$GITHUB_OUTPUT"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.9
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: apps/mobile/pnpm-lock.yaml
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ]; then
+            echo "::error::ANDROID_HOME is not set on this runner"
+            exit 1
+          fi
+
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(command -v sdkmanager)"
+          fi
+
+          yes | "$sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$sdkmanager" --install "platforms;android-37" "build-tools;37.0.0" "ndk;27.1.12297006"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Stamp versionCode
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          # expo prebuild copies the versionCode from app.json into build.gradle,
+          # so this must run before the native project is generated.
+          node -e '
+            const fs = require("node:fs");
+            const path = "app.json";
+            const source = fs.readFileSync(path, "utf8");
+            const patched = source.replace(/"versionCode":\s*\d+/, `"versionCode": ${process.env.VERSION_CODE}`);
+            if (patched === source) throw new Error("versionCode not found in app.json");
+            fs.writeFileSync(path, patched);
+          '
+
+          grep -q "\"versionCode\": ${VERSION_CODE}" app.json
+
+      - name: Generate Android project
+        run: pnpm android:prebuild
+
+      - name: Patch generated project for release builds
+        run: node scripts/ci-patch-android.mjs
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Prepare signing material
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing the $name secret in the release environment"
+              exit 1
+            fi
+          done
+
+          keystore="$RUNNER_TEMP/open-taxi-rj-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+
+          # Fail before the long build when the password or alias do not match.
+          keytool -list -keystore "$keystore" -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" > /dev/null
+
+          mkdir -p "$HOME/.gradle"
+          {
+            echo "OPENTAXIRJ_RELEASE_STORE_FILE=$keystore"
+            echo "OPENTAXIRJ_RELEASE_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "OPENTAXIRJ_RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+          } >> "$HOME/.gradle/gradle.properties"
+
+      - name: Build release APK
+        run: pnpm android:release
+
+      - name: Verify APK
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$apk"
+
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          tools="$sdk/build-tools/37.0.0"
+
+          "$tools/apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
+          if grep -q 'CN=Android Debug' "$RUNNER_TEMP/certs.txt"; then
+            echo "::error::The APK is signed with the debug keystore"
+            exit 1
+          fi
+
+          "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep '^package:' "$RUNNER_TEMP/badging.txt"
+
+          if ! grep -q "versionCode='${VERSION_CODE}'" "$RUNNER_TEMP/badging.txt"; then
+            echo "::error::Expected versionCode ${VERSION_CODE} in the APK"
+            exit 1
+          fi
+          if ! grep -q "versionName='4.1.20'" "$RUNNER_TEMP/badging.txt"; then
+            echo "::error::Expected versionName 4.1.20 in the APK"
+            exit 1
+          fi
+
+      - name: Stage APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk dist/open-taxi-rj.apk
+          ls -l dist/open-taxi-rj.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-taxi-rj-apk
+          path: apps/mobile/dist/open-taxi-rj.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create draft release
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/open-taxi-rj.apk --clobber
+            echo "Updated the existing release $TAG"
+            exit 0
+          fi
+
+          previous="build-$(( BUILD_NUMBER - 1 ))"
+          {
+            echo "Build $BUILD_NUMBER · versionCode $VERSION_CODE · ${GITHUB_SHA:0:7}"
+            echo
+            if git rev-parse -q --verify "refs/tags/$previous" > /dev/null; then
+              echo "## Changes since $previous"
+              git log --pretty=format:'- %s' "$previous..HEAD"
+            else
+              echo "## Changes"
+              git log --pretty=format:'- %s'
+            fi
+            echo
+          } > "$RUNNER_TEMP/notes.md"
+
+          gh release create "$TAG" dist/open-taxi-rj.apk \
+            --draft \
+            --title "Open Taxi RJ 4.1.20 (build $BUILD_NUMBER)" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --target "$GITHUB_SHA"
+
+          echo "Created the draft release $TAG"
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/open-taxi-rj-release.jks"
+          if [ -f "$HOME/.gradle/gradle.properties" ]; then
+            sed -i '/^OPENTAXIRJ_RELEASE_/d' "$HOME/.gradle/gradle.properties"
+          fi

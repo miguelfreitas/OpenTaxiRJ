@@ -151,8 +151,50 @@ cp android/app/build/outputs/apk/release/app-release.apk \
 
 > The current release build uses the project's generated debug key. It is suitable for
 > testing and local installation, but it must not be distributed as an official build.
-> For real distribution, configure a release keystore and signing in
-> `apps/mobile/android/app/build.gradle`.
+> For real distribution, use the GitHub Actions workflow described below.
+
+### GitHub release builds
+
+Official APKs are built and signed by GitHub Actions, so no local Android SDK or
+keystore is required.
+
+1. Open **Actions → Android release → Run workflow** on `main` and approve the `release`
+   environment when prompted.
+2. When the run finishes, the APK is attached to a **draft** release (`build-N`) and also
+   uploaded as the workflow artifact `open-taxi-rj-apk`.
+3. Download `open-taxi-rj.apk`, install it, and test it.
+4. Publish the draft release when it is ready to distribute.
+
+Draft releases are not public and are excluded from `/releases/latest/download`, so the
+download link only works after the release is published.
+
+One-time setup, in **Settings → Environments → New environment → `release`**:
+
+| Item | Value |
+| --- | --- |
+| Environment | `release`, with required reviewers and `main` as the only deployment branch |
+| Secret `ANDROID_KEYSTORE_BASE64` | `base64 open-taxi-rj-release.jks` (line breaks are fine) |
+| Secret `ANDROID_KEYSTORE_PASSWORD` | keystore password |
+| Secret `ANDROID_KEY_ALIAS` | alias used when the key was created |
+
+Back up the keystore and its password somewhere safe. Without them, no future build can
+update an installed app in place.
+
+Versioning: `versionName` stays at `4.1.20`; each release takes the next build counter
+`N`, recorded as the tag `build-N`, and `versionCode` is stamped as `1000 + N` during the
+build. The tag is the source of truth; the workflow never commits to the repository. The
+APK contains only the `armeabi-v7a` and `arm64-v8a` ABIs, so it cannot be installed on an
+emulator.
+
+Previous builds were signed with the debug key, and an APK signed with the release key
+cannot be installed over them:
+
+```sh
+adb uninstall org.opentaxirj.client
+```
+
+Uninstalling removes the app's local data and changes the `deviceId` reported to the
+server.
 
 ### Development build
 
