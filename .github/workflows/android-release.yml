@@ -105,7 +105,18 @@ jobs:
           fi
 
           yes | "$sdkmanager" --licenses > /dev/null 2>&1 || true
-          "$sdkmanager" --install "platforms;android-37" "build-tools;37.0.0" "ndk;27.1.12297006"
+
+          # From API 37 Google publishes the base platform as android-37.0;
+          # there is no `platforms;android-37` package.
+          "$sdkmanager" --install \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;27.1.12297006"
+
+          echo "installed platforms:"
+          ls "$sdk/platforms"
+          echo "installed build-tools:"
+          ls "$sdk/build-tools"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
