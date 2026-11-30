@@ -124,6 +124,32 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+      - name: Configure signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing the $name secret in the release environment"
+              exit 1
+            fi
+          done
+
+          keystore="$RUNNER_TEMP/open-taxi-rj-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+
+          mkdir -p "$HOME/.gradle"
+          {
+            echo "OPENTAXIRJ_RELEASE_STORE_FILE=$keystore"
+            echo "OPENTAXIRJ_RELEASE_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "OPENTAXIRJ_RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+          } >> "$HOME/.gradle/gradle.properties"
+
       - name: Stamp versionCode
         env:
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
@@ -156,35 +182,16 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Prepare signing material
+      - name: Validate signing keystore
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
 
-          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
-            if [ -z "${!name:-}" ]; then
-              echo "::error::Missing the $name secret in the release environment"
-              exit 1
-            fi
-          done
-
-          keystore="$RUNNER_TEMP/open-taxi-rj-release.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          chmod 600 "$keystore"
-
           # Fail before the long build when the password or alias do not match.
-          keytool -list -keystore "$keystore" -storepass "$ANDROID_KEYSTORE_PASSWORD" \
-            -alias "$ANDROID_KEY_ALIAS" > /dev/null
-
-          mkdir -p "$HOME/.gradle"
-          {
-            echo "OPENTAXIRJ_RELEASE_STORE_FILE=$keystore"
-            echo "OPENTAXIRJ_RELEASE_STORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
-            echo "OPENTAXIRJ_RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS"
-          } >> "$HOME/.gradle/gradle.properties"
+          keytool -list -keystore "$RUNNER_TEMP/open-taxi-rj-release.jks" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null
 
       - name: Build release APK
         run: pnpm android:release
