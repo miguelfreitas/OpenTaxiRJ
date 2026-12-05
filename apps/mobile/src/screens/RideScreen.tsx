@@ -151,7 +151,14 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
         const nextProfile = await refreshProfile();
         const race = nextProfile?.currentRace;
         const nextStatus = Number(race?.statusId ?? nextProfile?.statusId);
-        if (!race || nextStatus === 103 || nextStatus === 113 || nextStatus === 114) {
+        if (
+          !race ||
+          !race.raceId ||
+          nextStatus === 99 ||
+          nextStatus === 103 ||
+          nextStatus === 113 ||
+          nextStatus === 114
+        ) {
           setConfirmVisible(false);
           goHomeAfterRide();
           return;
@@ -282,7 +289,7 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
             <Text style={styles.statusSubtitle}>
               {connection === 'closed'
                 ? 'Conexão com o servidor perdida.'
-                : `Solicitação ${raceId}${statusId ? ` · status ${statusId}` : ''}`}
+                : `Solicitação ${raceId}`}
             </Text>
           </View>
         </View>

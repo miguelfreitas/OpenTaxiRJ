@@ -11,6 +11,7 @@ import {
 import { AppState } from 'react-native';
 import { getApiToken, getDriverPhotoUrl, WS_URL, type DriverPayload } from '../api/client';
 import { useAuth } from './AuthContext';
+import { useBooking } from './BookingContext';
 import type { Coordinate, RouteInfo } from '../types/booking';
 import { decodePolyline } from '../utils/polyline';
 import { parseBRL } from '../utils/money';
@@ -47,6 +48,7 @@ const RideContext = createContext<RideContextValue | null>(null);
 
 type WsSocket = {
   close: () => void;
+  send: (data: string) => void;
   onopen: (() => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: (() => void) | null;
@@ -154,13 +156,28 @@ function routeFromPayload(
   };
 }
 
+const KNOWN_RIDE_STATUSES = new Set([100, 103, 110, 111, 112, 113, 114]);
+
 function stageFor(statusId: number): RideStage | null {
   if (statusId === 100 || statusId === 110) return 'finding';
   if (statusId === 111) return 'waiting';
   if (statusId === 112) return 'in_race';
   if (statusId === 113 || statusId === 114) return 'finished';
-  if (statusId === 103) return 'idle';
+  if (statusId === 99 || statusId === 103) return 'idle';
   return null;
+}
+
+// The production server reports "no ride" as currentRace {statusId: 99}
+// (WithoutRace) instead of currentRace: null. Normalize it to the local
+// terminal status so the ride screen can leave the stale stage.
+function normalizeStatus(statusId: number): number {
+  return statusId === 99 ? 103 : statusId;
+}
+
+function isNoRace(race: CurrentRace | null | undefined): boolean {
+  if (!race) return true;
+  if (!race.raceId) return true;
+  return normalizeStatus(Number(race.statusId)) === 103;
 }
 
 export function RideProvider({ children }: { children: ReactNode }) {
@@ -168,6 +185,7 @@ export function RideProvider({ children }: { children: ReactNode }) {
   const connectRef = useRef<(raceId: string, attempt: number) => void>(() => undefined);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const watchdogTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const heartbeatTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconcileSeqRef = useRef(0);
   const raceIdRef = useRef<string | null>(null);
   const driverShapeRef = useRef('');
@@ -178,6 +196,8 @@ export function RideProvider({ children }: { children: ReactNode }) {
   const connectionRef = useRef(connection);
   connectionRef.current = connection;
   const [driver, setDriver] = useState<RideDriver | null>(null);
+  const driverRef = useRef(driver);
+  driverRef.current = driver;
   const [driverPosition, setDriverPosition] = useState<Coordinate | null>(null);
   const [driverPhotoUrl, setDriverPhotoUrl] = useState<string | null>(null);
   const [liveRoute, setLiveRoute] = useState<RouteInfo | null>(null);
@@ -185,6 +205,9 @@ export function RideProvider({ children }: { children: ReactNode }) {
   const { profile, refreshProfile } = useAuth();
   const profileRef = useRef(profile);
   profileRef.current = profile;
+  const { origin } = useBooking();
+  const originRef = useRef(origin);
+  originRef.current = origin;
   const stageRef = useRef(stage);
   stageRef.current = stage;
   const statusRef = useRef(statusId);
@@ -208,11 +231,29 @@ export function RideProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const clearHeartbeat = useCallback(() => {
+    if (heartbeatTimerRef.current) {
+      clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRideState = useCallback(() => {
+    setStage('idle');
+    setStatusId(103);
+    setDriver(null);
+    setDriverPosition(null);
+    setLiveRoute(null);
+    setFinalFare(null);
+    driverShapeRef.current = '';
+  }, []);
+
   const stop = useCallback(() => {
     if (raceIdRef.current) rideLog.event('ride.stop', { raceId: raceIdRef.current });
     raceIdRef.current = null;
     clearReconnect();
     clearWatchdog();
+    clearHeartbeat();
     const socket = socketRef.current;
     socketRef.current = null;
     if (socket) {
@@ -223,55 +264,55 @@ export function RideProvider({ children }: { children: ReactNode }) {
       socket.close();
     }
     setConnection('idle');
-    setStage('idle');
+    clearRideState();
     setStatusId(null);
-    setDriverPosition(null);
-    setLiveRoute(null);
-  }, [clearReconnect, clearWatchdog]);
+  }, [clearHeartbeat, clearReconnect, clearRideState, clearWatchdog]);
 
-  const applyRace = useCallback((race: CurrentRace, force = false) => {
-    const nextStatus = Number(race.statusId ?? 100);
-    const sameStatus = statusRef.current === nextStatus;
-    if (Number.isFinite(nextStatus)) {
+  const applyRace = useCallback(
+    (race: CurrentRace, force = false) => {
+      const rawStatus = Number(race.statusId ?? 100);
+      const nextStatus = Number.isFinite(rawStatus) ? normalizeStatus(rawStatus) : 100;
+      if (nextStatus === 103) {
+        clearRideState();
+        return;
+      }
+      const sameStatus = statusRef.current === nextStatus;
       setStatusId(nextStatus);
       const nextStage = stageFor(nextStatus);
       if (nextStage) setStage(nextStage);
-    }
-    if (race.driver) {
-      const shape = Object.keys(race.driver).sort().join(',');
-      if (shape !== driverShapeRef.current) {
-        driverShapeRef.current = shape;
-        rideLog.driver('profile.shape', race.driver, {
-          raceId: race.raceId,
-          statusId: nextStatus,
-          shape,
-        });
+      if (race.driver) {
+        const shape = Object.keys(race.driver).sort().join(',');
+        if (shape !== driverShapeRef.current) {
+          driverShapeRef.current = shape;
+          rideLog.driver('profile.shape', race.driver, {
+            raceId: race.raceId,
+            statusId: nextStatus,
+            shape,
+          });
+        }
+        setDriver((current) => ({ ...current, ...race.driver }));
+        const position =
+          coordinateFromPoint(race.driver.addressAcceptedRace) ??
+          coordinateFromPoint(race.driver.position);
+        if (position && (force || !sameStatus || !driverPositionRef.current)) {
+          setDriverPosition(position);
+        }
       }
-      setDriver((current) => ({ ...current, ...race.driver }));
-      const position =
-        coordinateFromPoint(race.driver.addressAcceptedRace) ??
-        coordinateFromPoint(race.driver.position);
-      if (position && (force || !sameStatus || !driverPositionRef.current)) {
-        setDriverPosition(position);
+      const route =
+        nextStatus === 111
+          ? race.routeDriverPassenger ?? race.routeOriginDestination
+          : race.routeOriginDestination ?? race.routeDriverPassenger;
+      const nextRoute = routeFromPayload(route);
+      if (nextRoute && (force || !sameStatus || !liveRouteRef.current)) {
+        setLiveRoute(nextRoute);
       }
-    }
-    const route =
-      nextStatus === 111
-        ? race.routeDriverPassenger ?? race.routeOriginDestination
-        : race.routeOriginDestination ?? race.routeDriverPassenger;
-    const nextRoute = routeFromPayload(route);
-    if (nextRoute && (force || !sameStatus || !liveRouteRef.current)) {
-      setLiveRoute(nextRoute);
-    }
-    if (nextStatus === 113 || nextStatus === 114) {
-      const fare = finalFareFrom(race);
-      if (fare) setFinalFare(fare);
-    }
-    if (nextStatus === 103) {
-      setDriverPosition(null);
-      setLiveRoute(null);
-    }
-  }, []);
+      if (nextStatus === 113 || nextStatus === 114) {
+        const fare = finalFareFrom(race);
+        if (fare) setFinalFare(fare);
+      }
+    },
+    [clearRideState],
+  );
 
   const reconcileProfile = useCallback(
     async (raceId: string) => {
@@ -288,18 +329,17 @@ export function RideProvider({ children }: { children: ReactNode }) {
           statusId: race?.statusId ?? null,
           hasDriver: Boolean(race?.driver),
         });
-        if (!race) {
-          setStage('idle');
-          setStatusId(103);
+        if (isNoRace(race)) {
+          clearRideState();
           return;
         }
-        if (race.raceId && race.raceId !== raceId) return;
+        if (!race || race.raceId !== raceId) return;
         applyRace(race);
       } catch {
         return;
       }
     },
-    [applyRace, refreshProfile],
+    [applyRace, clearRideState, refreshProfile],
   );
 
   const startWatchdog = useCallback(
@@ -312,6 +352,38 @@ export function RideProvider({ children }: { children: ReactNode }) {
       }, 30000);
     },
     [clearWatchdog, reconcileProfile],
+  );
+
+  // The original client sends the passenger origin as status 199 every 10s
+  // while the FindingDriver screen is open. It is the only client -> server
+  // frame the passenger app produces during dispatch.
+  const startHeartbeat = useCallback(
+    (raceId: string) => {
+      clearHeartbeat();
+      heartbeatTimerRef.current = setInterval(() => {
+        if (raceIdRef.current !== raceId) return;
+        if (stageRef.current !== 'finding') return;
+        if (connectionRef.current !== 'open') return;
+        const socket = socketRef.current;
+        const place = originRef.current;
+        if (!socket || !place) return;
+        const currentProfile = profileRef.current;
+        const cityId =
+          currentProfile?.currentRace?.city?.cityId ?? currentProfile?.city?.cityId ?? '1';
+        const payload = {
+          lat: place.coordinate.latitude,
+          lng: place.coordinate.longitude,
+          cityId,
+        };
+        try {
+          socket.send(JSON.stringify({ statusId: 199, payload }));
+          rideLog.ws('location', { raceId, ...payload });
+        } catch (error) {
+          rideLog.ws('location_error', { raceId, error });
+        }
+      }, 10000);
+    },
+    [clearHeartbeat],
   );
 
   const connect = useCallback(
@@ -353,17 +425,104 @@ export function RideProvider({ children }: { children: ReactNode }) {
           if (currentRace?.raceId && currentRace.raceId !== raceIdRef.current) return;
           const rawStatus = Number(message.statusId);
           if (!Number.isFinite(rawStatus)) return;
+
           if (rawStatus === 105) {
             void reconcileProfile(raceId);
             return;
           }
-          const currentStatus = Number(currentRace?.statusId ?? rawStatus);
-          const nextStatus =
-            (rawStatus === 100 || rawStatus === 110) &&
-            Number.isFinite(currentStatus) &&
-            currentStatus > 100
-              ? currentStatus
-              : rawStatus;
+
+          // 99 is WithoutRace: let the profile decide whether the ride is gone.
+          if (rawStatus === 99) {
+            rideLog.ws('without_race', {
+              raceId,
+              currentRaceId: currentRace?.raceId ?? null,
+            });
+            void reconcileProfile(raceId);
+            return;
+          }
+
+          // 102/213 are position and route frames, not ride status changes.
+          if (rawStatus === 102) {
+            const position = coordinateFromPoint(
+              payload?.position ??
+                payload?.driver?.position ??
+                currentRace?.driver?.position,
+            );
+            if (position) setDriverPosition(position);
+            rideLog.rideState('ws', {
+              raceId,
+              statusId: statusRef.current,
+              stage: stageRef.current,
+              hasDriver: Boolean(driverRef.current),
+              position,
+              hasRoute: Boolean(liveRouteRef.current),
+            });
+            return;
+          }
+
+          if (rawStatus === 213) {
+            const nextRoute = routeFromPayload(
+              {
+                polyline: payload?.polyline,
+                distance: { value: payload?.distance },
+                duration: { value: payload?.duration },
+              },
+              60,
+              1000,
+            );
+            if (nextRoute) setLiveRoute(nextRoute);
+            rideLog.rideState('ws', {
+              raceId,
+              statusId: statusRef.current,
+              stage: stageRef.current,
+              hasDriver: Boolean(driverRef.current),
+              position: null,
+              hasRoute: Boolean(nextRoute),
+            });
+            return;
+          }
+
+          if (!KNOWN_RIDE_STATUSES.has(rawStatus)) {
+            rideLog.ws('unknown_status', { raceId, statusId: rawStatus });
+            return;
+          }
+
+          if ((rawStatus === 100 || rawStatus === 110) && !currentRace) {
+            void reconcileProfile(raceId);
+            return;
+          }
+
+          const currentStatus = Number(currentRace?.statusId);
+          let nextStatus = rawStatus;
+          if (Number.isFinite(currentStatus)) {
+            if (currentStatus === 99) {
+              nextStatus = 103;
+            } else if (
+              currentStatus === 103 ||
+              currentStatus === 113 ||
+              currentStatus === 114
+            ) {
+              nextStatus = currentStatus;
+            } else if (
+              (rawStatus === 100 || rawStatus === 110) &&
+              currentStatus > 100
+            ) {
+              nextStatus = currentStatus;
+            }
+          }
+          if (nextStatus === 103) {
+            clearRideState();
+            rideLog.rideState('ws', {
+              raceId,
+              statusId: nextStatus,
+              stage: 'idle',
+              hasDriver: false,
+              position: null,
+              hasRoute: false,
+            });
+            return;
+          }
+
           setStatusId(nextStatus);
           const nextStage = stageFor(nextStatus);
           if (nextStage) setStage(nextStage);
@@ -402,26 +561,11 @@ export function RideProvider({ children }: { children: ReactNode }) {
               payload?.routeOriginDestination ?? currentRace?.routeOriginDestination,
             );
             if (nextRoute) setLiveRoute(nextRoute);
-          } else if (nextStatus === 213) {
-            const nextRoute = routeFromPayload(
-              {
-                polyline: payload?.polyline,
-                distance: { value: payload?.distance },
-                duration: { value: payload?.duration },
-              },
-              60,
-              1000,
-            );
-            if (nextRoute) setLiveRoute(nextRoute);
           } else if (nextStatus === 100 || nextStatus === 110) {
             const nextRoute = routeFromPayload(
               currentRace?.routeDriverPassenger ?? currentRace?.routeOriginDestination,
             );
             if (nextRoute) setLiveRoute(nextRoute);
-          }
-          if (nextStatus === 103) {
-            setDriverPosition(null);
-            setLiveRoute(null);
           }
           if (nextStatus === 113 || nextStatus === 114) {
             const fare = finalFareFrom(payload) ?? finalFareFrom(currentRace);
@@ -463,7 +607,7 @@ export function RideProvider({ children }: { children: ReactNode }) {
         void reconcileProfile(raceId);
       };
     },
-    [clearReconnect, reconcileProfile],
+    [clearReconnect, clearRideState, reconcileProfile],
   );
   connectRef.current = connect;
 
@@ -473,9 +617,12 @@ export function RideProvider({ children }: { children: ReactNode }) {
       stop();
       raceIdRef.current = raceId;
       startWatchdog(raceId);
-      const initialStage = initialStatusId ? stageFor(initialStatusId) : null;
+      const normalizedInitial =
+        initialStatusId !== undefined ? normalizeStatus(initialStatusId) : undefined;
+      const initialStage =
+        normalizedInitial !== undefined ? stageFor(normalizedInitial) : null;
       setStage(initialStage ?? 'finding');
-      setStatusId(initialStatusId ?? 100);
+      setStatusId(normalizedInitial ?? 100);
       driverShapeRef.current = '';
       setDriver(null);
       setDriverPosition(null);
@@ -488,8 +635,9 @@ export function RideProvider({ children }: { children: ReactNode }) {
       if (recovered?.raceId === raceId) applyRace(recovered, true);
 
       connect(raceId, 0);
+      startHeartbeat(raceId);
     },
-    [applyRace, connect, startWatchdog, stop],
+    [applyRace, connect, startHeartbeat, startWatchdog, stop],
   );
 
   const driverId = driver?.taxiDriverId ?? driver?.driverId;

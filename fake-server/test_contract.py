@@ -523,6 +523,26 @@ class FakeContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["ratings"]["fake-race-1"]["ratingSelected"], 5, state)
         self.assertEqual(state["ratings"]["fake-race-1"]["comment"], "Excelente", state)
 
+    async def test_idle_profile_reports_without_race_stub(self):
+        await self.reset()
+        status, body = await self.get("/aboutme/aboutMePassenger")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["payload"]["currentRace"], {"statusId": 99}, body)
+
+    async def test_passenger_location_199_is_recorded(self):
+        await self.reset()
+        payload = {"lat": -22.9068, "lng": -43.1729, "cityId": "1"}
+        async with self.session.ws_connect(f"ws://127.0.0.1:{self.port}/", headers=AUTH) as ws:
+            await ws.send_json({"statusId": 199, "payload": payload})
+            state = {}
+            for _ in range(50):
+                status, state = await self.get("/_control/state")
+                self.assertEqual(status, 200, state)
+                if state.get("locationCount"):
+                    break
+                await asyncio.sleep(0.05)
+        self.assertEqual(state.get("lastLocation"), payload, state)
+
     async def test_payment_refused(self):
         await self.reset("create_payment_refused")
         status, body = await self.post("/races/create", {})

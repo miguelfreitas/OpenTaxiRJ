@@ -248,7 +248,7 @@ On success the client continues to sign-in with the new phone number.
     "passengerId": "fake-passenger-1",
     "statusId": 99,
     "typeOfCall": null,
-    "currentRace": null,
+    "currentRace": { "statusId": 99 },
     "associatedPaymentMethod": {
       "pindex": 1,
       "paymentId": "money",
@@ -268,8 +268,11 @@ On success the client continues to sign-in with the new phone number.
 }
 ```
 
-`currentRace` is the startup recovery source. While a ride is active it must be non-null
-and include `raceId`, `statusId`, origin/destination, and the driver when accepted.
+`currentRace` is the startup recovery source. Production never sends `currentRace: null`:
+the no-ride state is the stub `{ "statusId": 99 }` (WithoutRace), with no `raceId`.
+While a ride is active `currentRace` includes `raceId`, `statusId`, origin/destination,
+and the driver when accepted. Treat 99 or a missing `raceId` as no active race; only
+`raceId` makes the object recoverable.
 
 `POST /aboutme/getMyOriginCity` `{ lat, lng }` returns:
 
@@ -451,6 +454,7 @@ The client sends a location update:
 |---|---|
 | 80 | No-op/keepalive-like branch |
 | 90 | Payment refused; `payload.refuseReason`, error `ws_refused_credit_card` |
+| 99 | WithoutRace sentinel in `currentRace` (no `raceId`); treat as no active ride |
 | 100 | Current-race/status update, restore, or progress update |
 | 101 | `setBaratinhas(payload)` (excluded) |
 | 102 | Driver position; `payload.position.lat/lng` and optional `isFromReactNative`; may request recalculation |
@@ -462,7 +466,7 @@ The client sends a location update:
 | 112 | InRace |
 | 113 | Race finished; RaceFinished/rating |
 | 114 | Finished status in `currentRace`; clone maps to finished |
-| 199 | Client-to-server location update |
+| 199 | Client-to-server location update; original sends the origin pin every 10 s while FindingDriver |
 | 213 | Current-phase route snapshot (can follow 111/112 or update mid-ride); polyline, distance in km, duration in minutes |
 
 ### 8.3 Status 111: acceptance
@@ -620,8 +624,16 @@ The clone now:
 - Runs a 30-second watchdog while finding, waiting, or in-race; if the socket stays
   half-open and no terminal frame arrives, it refreshes the profile and applies the
   server state.
-- If the profile has no `currentRace`, closes the local ride (status 103) and
-  returns home, including when the local stage was still FindingDriver.
+- Treats `currentRace` 99 (`WithoutRace`) or a `currentRace` without `raceId` as
+  "no ride", exactly like `null`, closes the local ride (status 103), and returns
+  home, including when the local stage was still FindingDriver or WaitingDriver.
+  The original's WS switch has no 99 branch; it converges through
+  `updatePassengerAndStatus` on 105/push/resume. The clone reconciles immediately
+  on a 99 frame so a dropped terminal frame cannot leave it on WaitingDriver.
+- Sends the original client's passenger-location heartbeat while FindingDriver:
+  `{ "statusId": 199, "payload": { "lat", "lng", "cityId" } }` every 10 s, using
+  the selected origin coordinate (the original sends the origin pin, not the live
+  device position).
 - Recovers driver/status/route from `currentRace` when the profile still has the
   ride, including `100/110` messages whose `currentRace.statusId` is already
   `111/112`.

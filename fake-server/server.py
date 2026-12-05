@@ -50,6 +50,8 @@ STATE = {
     "race": None,
     "history": [],
     "ws_clients": set(),
+    "last_location": None,
+    "location_count": 0,
     "scenario": DEFAULT_SCENARIO if DEFAULT_SCENARIO in SCENARIOS else "accept",
     "generation": 0,
     "ride_task": None,
@@ -385,7 +387,8 @@ def passenger_payload():
         "passengerId": "fake-passenger-1",
         "statusId": 99,
         "typeOfCall": None,
-        "currentRace": None,
+        # Production returns this stub instead of currentRace: null.
+        "currentRace": {"statusId": 99},
         "associatedPaymentMethod": dict(STATE["payment"]),
         "isAbleToUsePaymentInApp": True,
         "user": dict(STATE["user"]),
@@ -828,6 +831,8 @@ def control_state():
         "race": STATE["race"],
         "historyCount": len(STATE["history"]),
         "wsClients": len(STATE["ws_clients"]),
+        "lastLocation": STATE["last_location"],
+        "locationCount": STATE["location_count"],
         "ratings": STATE["ratings"],
         "authStatus": STATE["auth_status"],
         "signupStatus": STATE["signup_status"],
@@ -859,6 +864,13 @@ async def handle(request: web.Request):
             async for msg in ws:
                 if msg.type == web.WSMsgType.TEXT:
                     log_event("ws_message", path=request.path, text=msg.data)
+                    try:
+                        frame = json.loads(msg.data)
+                    except Exception:
+                        frame = None
+                    if isinstance(frame, dict) and frame.get("statusId") == 199:
+                        STATE["last_location"] = frame.get("payload")
+                        STATE["location_count"] += 1
                 elif msg.type == web.WSMsgType.ERROR:
                     log_event("ws_error", error=str(ws.exception()))
         finally:
@@ -899,6 +911,8 @@ async def handle(request: web.Request):
     if path == "/_control/reset":
         STATE["race"] = None
         STATE["history"] = []
+        STATE["last_location"] = None
+        STATE["location_count"] = 0
         STATE["ratings"] = {}
         STATE["chat_seen"].clear()
         STATE["auth_status"] = int(os.environ.get("FAKE_AUTH_STATUS", "201"))
