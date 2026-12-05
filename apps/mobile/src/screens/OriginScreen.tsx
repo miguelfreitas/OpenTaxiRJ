@@ -8,6 +8,7 @@ import type { RootStackParamList } from '../navigation/types';
 import type { Place, RouteInfo } from '../types/booking';
 import type { RacePoint } from '../api/client';
 import { decodePolyline } from '../utils/polyline';
+import { parseBRL } from '../utils/money';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Origin'>;
 
@@ -18,8 +19,12 @@ function racePointToPlace(
   id: string,
   fallback: string,
 ): Place | null {
-  const latitude = Number(point?.position?.lat ?? point?.latitude);
-  const longitude = Number(point?.position?.lng ?? point?.longitude);
+  const latitude = Number(
+    point?.position?.lat ?? point?.coords?.lat ?? point?.latitude,
+  );
+  const longitude = Number(
+    point?.position?.lng ?? point?.coords?.lng ?? point?.longitude,
+  );
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
   const label = point?.formattedAddress?.trim() || fallback;
   return {
@@ -71,12 +76,12 @@ export function OriginScreen({ navigation }: Props) {
 
     const route = race.routeOriginDestination;
     const originPlace = racePointToPlace(
-      route?.origin ?? race.origin,
+      race.geolocationData?.origin ?? race.origin ?? route?.origin,
       `recovered-origin-${raceId}`,
       'Origem',
     );
     const destinationPlace = racePointToPlace(
-      route?.destination ?? race.destination,
+      race.geolocationData?.destination ?? race.destination ?? route?.destination,
       `recovered-destination-${raceId}`,
       'Destino',
     );
@@ -84,13 +89,14 @@ export function OriginScreen({ navigation }: Props) {
     if (originPlace) setOrigin(originPlace);
     if (destinationPlace) setDestination(destinationPlace);
     if (routeInfo) setRoute(routeInfo);
-    if (race.raceDiscount || race.estimatedPrice !== undefined) {
+    const amount = parseBRL(race.estimatedPrice ?? race.priceToPay ?? race.total);
+    if (amount !== null && amount > 0) {
       setFare({
         id: race.raceDiscount?.id ?? `recovered-fare-${raceId}`,
         label: race.raceDiscount?.fare ?? 'Tarifa Normal',
         flag: race.raceDiscount?.flag ?? 'Bandeira 1',
         drivers: 0,
-        amount: Number(race.estimatedPrice ?? 0),
+        amount,
       });
     }
     clearActiveRide();
