@@ -35,6 +35,8 @@ DISCOUNTS = (
 SCENARIOS = {
     "accept",
     "no_driver",
+    "no_driver_timeout",
+    "driver_cancel",
     "in_race",
     "finished",
     "complete_run",
@@ -367,6 +369,8 @@ def current_race_payload(race):
         "raceDiscount": race.get("raceDiscount") or {"fare": "Tarifa Normal", "flag": "Bandeira 1"},
         "urlShareRace": "https://fake.taxi.rio/race/fake-race-1",
         "paymentMethod": race.get("paymentMethod") or {"pindex": 0, "paymentId": "money"},
+        "associatedPaymentMethod": race.get("associatedPaymentMethod")
+        or {"pindex": 1, "name": "Dinheiro"},
         "cityId": "1",
         "cityName": "Rio de Janeiro",
         "distance": {"value": 12000},
@@ -661,6 +665,24 @@ def final_race_payload(race, driver):
     }
 
 
+def apply_final_fare(race, driver):
+    final = final_race_payload(race, driver)
+    for key in (
+        "geolocationData",
+        "raceDiscount",
+        "discount",
+        "discountValue",
+        "total",
+        "priceToPay",
+        "tolls",
+        "invalid",
+        "suspect",
+        "associatedPaymentMethod",
+    ):
+        race[key] = final[key]
+    return final
+
+
 async def simulate_complete_run(generation, driver, race):
     route = race.get("routeOriginDestination") or {}
     coordinates = decode_polyline(route.get("polyline", ""))
@@ -721,10 +743,11 @@ async def simulate_complete_run(generation, driver, race):
         "lat": coordinates[-1][0],
         "lng": coordinates[-1][1],
     })
+    final = apply_final_fare(final_race, driver)
     STATE["race"] = final_race
     if not any(r.get("raceId") == final_race.get("raceId") for r in STATE["history"]):
         STATE["history"].insert(0, current_race_payload(final_race))
-    await ws_broadcast(113, final_race_payload(final_race, driver))
+    await ws_broadcast(113, final)
 
 
 async def simulate_ride(generation):
@@ -735,6 +758,13 @@ async def simulate_ride(generation):
     await ws_broadcast(100, {"currentRace": race, "statusId": 100})
     scenario = STATE["scenario"]
     if scenario == "no_driver":
+        return
+    if scenario == "no_driver_timeout":
+        await asyncio.sleep(2)
+        if generation != STATE["generation"]:
+            return
+        STATE["race"] = None
+        await ws_broadcast(103, {"currentRace": None, "statusId": 103})
         return
     if scenario == "ws_payment_refused":
         await ws_broadcast(90, {"refuseReason": "fake-payment-refused"})
@@ -758,6 +788,13 @@ async def simulate_ride(generation):
         "currentRace": race111,
         "statusId": 111,
     })
+    if scenario == "driver_cancel":
+        await asyncio.sleep(2)
+        if generation != STATE["generation"]:
+            return
+        STATE["race"] = None
+        await ws_broadcast(104, {"currentRace": None, "statusId": 104})
+        return
     if scenario not in ("in_race", "finished", "complete_run"):
         return
 
@@ -805,10 +842,11 @@ async def simulate_ride(generation):
         return
     race113 = dict(race)
     race113.update({"statusId": 113, "driver": driver})
+    final = apply_final_fare(race113, driver)
     STATE["race"] = race113
     if not any(r.get("raceId") == race113.get("raceId") for r in STATE["history"]):
         STATE["history"].insert(0, current_race_payload(race113))
-    await ws_broadcast(113, final_race_payload(race113, driver))
+    await ws_broadcast(113, final)
 
 
 def start_ride():

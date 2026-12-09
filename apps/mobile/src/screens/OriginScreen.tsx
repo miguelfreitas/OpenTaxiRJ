@@ -4,6 +4,7 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { PlacePicker } from './PlacePicker';
 import { useAuth } from '../state/AuthContext';
 import { useBooking } from '../state/BookingContext';
+import { useRide } from '../state/RideContext';
 import type { RootStackParamList } from '../navigation/types';
 import type { Place, RouteInfo } from '../types/booking';
 import type { RacePoint } from '../api/client';
@@ -13,6 +14,7 @@ import { parseBRL } from '../utils/money';
 type Props = NativeStackScreenProps<RootStackParamList, 'Origin'>;
 
 const RECOVERABLE_STATUSES = new Set([100, 110, 111, 112]);
+const FINISHED_STATUSES = new Set([113, 114]);
 
 function racePointToPlace(
   point: RacePoint | undefined,
@@ -60,6 +62,7 @@ function recoveredRoute(
 export function OriginScreen({ navigation }: Props) {
   const { origin, setOrigin, setDestination, setRoute, setFare } = useBooking();
   const { profile, clearActiveRide } = useAuth();
+  const { hydrateFinished } = useRide();
   const isFocused = useIsFocused();
   const recoveredRef = useRef<string | null>(null);
 
@@ -68,11 +71,18 @@ export function OriginScreen({ navigation }: Props) {
     const race = profile?.currentRace;
     const raceId = race?.raceId;
     const statusId = Number(race?.statusId ?? profile?.statusId);
-    if (!raceId || !RECOVERABLE_STATUSES.has(statusId)) {
+    if (!raceId || (!RECOVERABLE_STATUSES.has(statusId) && !FINISHED_STATUSES.has(statusId))) {
       return;
     }
     if (recoveredRef.current === raceId) return;
     recoveredRef.current = raceId;
+
+    if (FINISHED_STATUSES.has(statusId)) {
+      hydrateFinished(race);
+      clearActiveRide();
+      navigation.navigate('RateRide', { raceId });
+      return;
+    }
 
     const route = race.routeOriginDestination;
     const originPlace = racePointToPlace(
@@ -101,7 +111,17 @@ export function OriginScreen({ navigation }: Props) {
     }
     clearActiveRide();
     navigation.navigate('Ride', { raceId, initialStatusId: statusId });
-  }, [clearActiveRide, isFocused, navigation, profile, setDestination, setFare, setOrigin, setRoute]);
+  }, [
+    clearActiveRide,
+    hydrateFinished,
+    isFocused,
+    navigation,
+    profile,
+    setDestination,
+    setFare,
+    setOrigin,
+    setRoute,
+  ]);
 
   return (
     <PlacePicker

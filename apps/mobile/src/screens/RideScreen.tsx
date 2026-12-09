@@ -21,10 +21,12 @@ import {
   type CameraRef,
 } from '@maplibre/maplibre-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { cancelRide, isNoCancelableRideError } from '../api/client';
 import { DriverMarker, OriginPin } from '../components/OriginPin';
 import { OSM_STYLE_URL } from '../mapStyle';
+import { subscribeToIncomingChat } from '../services/chat';
 import { useAuth } from '../state/AuthContext';
 import { useBooking } from '../state/BookingContext';
 import { useRide } from '../state/RideContext';
@@ -33,6 +35,7 @@ import type { RootStackParamList } from '../navigation/types';
 import { driverInitial, driverName, driverVehicle } from '../utils/driver';
 import { digitsOnly, formatPhoneNumber } from '../utils/phone';
 import { formatBRL, formatDistance, formatDuration, toLngLat } from '../utils/geo';
+import { showToast } from '../utils/toast';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Ride'>;
 
@@ -47,13 +50,17 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
     driverPosition,
     driverPhotoUrl,
     liveRoute,
+    endReason,
     start,
     stop,
   } = useRide();
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
   const { raceId, initialStatusId } = navRoute.params;
   const cameraRef = useRef<CameraRef>(null);
   const allowLeaveRef = useRef(false);
+  const finishedRef = useRef(false);
+  const userCancelRef = useRef(false);
   const startedRaceRef = useRef<string | null>(null);
   const startRef = useRef(start);
   startRef.current = start;
@@ -66,22 +73,34 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
 
   const activeRoute = liveRoute ?? route;
 
+  const goToRateRide = () => {
+    finishedRef.current = true;
+    allowLeaveRef.current = true;
+    clearActiveRide();
+    navigation.replace('RateRide', { raceId });
+  };
+
   useEffect(() => {
     if (startedRaceRef.current === raceId) return;
     startedRaceRef.current = raceId;
+    finishedRef.current = false;
     startRef.current(raceId, initialStatusRef.current);
     return () => {
       startedRaceRef.current = null;
-      stopRef.current();
+      // Keep the driver/final fare alive while RateRide is on top. RateRide
+      // calls stop() itself once the rating is submitted or skipped.
+      if (finishedRef.current) {
+        stopRef.current({ preserveSummary: true });
+      } else {
+        stopRef.current();
+      }
     };
   }, [raceId]);
 
   useEffect(() => {
     const hardwareBack = BackHandler.addEventListener('hardwareBackPress', () => {
       if (stage === 'finished') {
-        allowLeaveRef.current = true;
-        reset();
-        navigation.popToTop();
+        goToRateRide();
         return true;
       }
       setConfirmVisible(true);
@@ -113,19 +132,48 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
 
   useEffect(() => {
     if (stage !== 'finished') return;
-    allowLeaveRef.current = true;
-    clearActiveRide();
-    navigation.replace('RateRide', { raceId });
-  }, [clearActiveRide, navigation, raceId, stage]);
+    goToRateRide();
+    // goToRateRide is intentionally not a dependency: this effect only needs
+    // to run once when the stage becomes finished.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage]);
 
   useEffect(() => {
-    if (statusId !== 103) return;
+    if (statusId !== 103 && statusId !== 104) return;
     allowLeaveRef.current = true;
     clearActiveRide();
+    if (!userCancelRef.current) {
+      if (endReason === 'no_driver') {
+        showToast('Nenhum motorista aceitou a corrida.');
+      } else if (endReason === 'driver_cancelled') {
+        showToast('O motorista cancelou a corrida.');
+      } else if (endReason === 'ride_ended') {
+        showToast('A corrida foi encerrada.');
+      }
+    }
     stop();
     reset();
     navigation.popToTop();
-  }, [clearActiveRide, navigation, reset, statusId, stop]);
+  }, [clearActiveRide, endReason, navigation, reset, statusId, stop]);
+
+  // When a driver message arrives while the user is on the map, open the
+  // Chat screen. The original client does this from WaitingDriver; we also
+  // cover InRace. The listener ignores messages that predate it and is
+  // detached while another screen (including Chat) is focused.
+  useEffect(() => {
+    if (!isFocused) return;
+    if (stage !== 'waiting' && stage !== 'in_race') return;
+    let navigating = false;
+    const unsubscribe = subscribeToIncomingChat(raceId, () => {
+      if (navigating) return;
+      navigating = true;
+      navigation.navigate('Chat', { raceId });
+    });
+    return () => {
+      navigating = false;
+      unsubscribe();
+    };
+  }, [isFocused, navigation, raceId, stage]);
 
   const goHomeAfterRide = () => {
     allowLeaveRef.current = true;
@@ -136,6 +184,7 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
   };
 
   const confirmCancel = async () => {
+    userCancelRef.current = true;
     setCancelling(true);
     try {
       await cancelRide();
@@ -156,6 +205,7 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
           !race.raceId ||
           nextStatus === 99 ||
           nextStatus === 103 ||
+          nextStatus === 104 ||
           nextStatus === 113 ||
           nextStatus === 114
         ) {
@@ -170,6 +220,7 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
       );
     } finally {
       setCancelling(false);
+      userCancelRef.current = false;
     }
   };
 
@@ -250,7 +301,7 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
           accessibilityLabel="Voltar"
           onPress={() => {
             if (stage === 'finished') {
-              navigation.replace('RateRide', { raceId });
+              goToRateRide();
             } else {
               setConfirmVisible(true);
             }
@@ -368,7 +419,7 @@ export function RideScreen({ navigation, route: navRoute }: Props) {
         {stage === 'finished' ? (
           <Pressable
             accessibilityRole="button"
-            onPress={() => navigation.replace('RateRide', { raceId })}
+            onPress={() => goToRateRide()}
             style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
           >
             <Text style={styles.primaryButtonText}>Avaliar corrida</Text>

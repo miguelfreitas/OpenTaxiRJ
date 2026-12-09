@@ -304,6 +304,28 @@ class FakeContractTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200)
             self.assertEqual(await self.receive_statuses(ws, 1), [103])
 
+    async def test_driver_cancel_sends_104(self):
+        await self.reset("driver_cancel")
+        async with self.session.ws_connect(f"ws://127.0.0.1:{self.port}/", headers=AUTH) as ws:
+            status, _ = await self.post("/races/create", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(await self.receive_statuses(ws, 2), [100, 111])
+            self.assertEqual(await self.receive_statuses(ws, 1, timeout=8), [104])
+        status, body = await self.get("/aboutme/aboutMePassenger")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["payload"]["currentRace"], {"statusId": 99}, body)
+
+    async def test_no_driver_timeout_sends_103(self):
+        await self.reset("no_driver_timeout")
+        async with self.session.ws_connect(f"ws://127.0.0.1:{self.port}/", headers=AUTH) as ws:
+            status, _ = await self.post("/races/create", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(await self.receive_statuses(ws, 1), [100])
+            self.assertEqual(await self.receive_statuses(ws, 1, timeout=8), [103])
+        status, body = await self.get("/aboutme/aboutMePassenger")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["payload"]["currentRace"], {"statusId": 99}, body)
+
     async def test_driver_payload_parity(self):
         await self.reset("accept")
         async with self.session.ws_connect(f"ws://127.0.0.1:{self.port}/", headers=AUTH) as ws:

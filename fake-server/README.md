@@ -15,7 +15,7 @@ loopback alias `10.0.2.2`, which is already the app's default local configuratio
   refusal `90`).
 - Selectable ride scenarios for normal, error, and terminal states.
 - Optional Firebase RTDB chat bridge.
-- 17 contract tests that run without the app, Firebase, or external routing.
+- 22 contract tests that run without the app, Firebase, or external routing.
 - Request logging under `logs/requests.jsonl`.
 
 The server does not call the real Taxi.Rio API.
@@ -145,6 +145,8 @@ Select the initial scenario with `RIDE_SCENARIO`, or change it at runtime throug
 | --- | --- |
 | `accept` | Sends `100`, then `111` when the driver accepts. Stops at the accepted state. |
 | `no_driver` | Sends only `100`; no driver is found. |
+| `no_driver_timeout` | Sends `100`, then terminal `103` after the dispatch timeout. |
+| `driver_cancel` | Sends `100`, `111`, then terminal `104` to simulate a driver cancellation/pairing reset. |
 | `in_race` | Sends `100`, `111`, `112`, driver position `102`, and route update `213`. |
 | `finished` | Runs the `in_race` sequence and then sends terminal state `113`. |
 | `complete_run` | Moves the driver across the route, sends multiple `102` events, a `213` update, and finishes with `113`. |

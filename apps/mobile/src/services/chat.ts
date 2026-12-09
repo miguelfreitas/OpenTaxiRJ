@@ -63,6 +63,37 @@ function normalizeMessages(
     .filter((item): item is ChatMessage => Boolean(item));
 }
 
+// Listens only to the driver -> passenger box and reports messages that
+// arrive after the listener was attached. Used to auto-open the Chat screen
+// while the user is on the ride map. Messages already present when the
+// listener starts are treated as a baseline and do not trigger navigation.
+export function subscribeToIncomingChat(
+  raceId: string,
+  onMessage: (message: ChatMessage) => void,
+) {
+  const passengerRef = ref(db(), chatPath(raceId, 'Passenger'));
+  let seen: Set<string> | null = null;
+  const unsubscribe = onValue(passengerRef, (snapshot) => {
+    const raw = snapshot.val();
+    rideLog.event('chat.snapshot', { box: 'Passenger', raceId, raw });
+    const messages = normalizeMessages(raw, false);
+    const ids = new Set(messages.map((message) => message.id));
+    if (seen === null) {
+      seen = ids;
+      return;
+    }
+    for (const message of messages) {
+      if (seen.has(message.id)) continue;
+      seen.add(message.id);
+      onMessage(message);
+    }
+  });
+  return () => {
+    off(passengerRef);
+    unsubscribe();
+  };
+}
+
 export function subscribeToChat(
   raceId: string,
   onChange: (messages: ChatMessage[]) => void,
